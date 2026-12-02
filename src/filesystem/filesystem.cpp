@@ -363,19 +363,29 @@ struct CacheEnumData {
 
   CacheEnumData(FileSystemPrivate *p) : p(p) {
 #ifdef __APPLE__
+    /* "utf-8-mac" only exists in Apple's modified libiconv. GNU libiconv
+     * (the vendored copy) doesn't have it, so this can fail. */
     nfd2nfc = iconv_open("utf-8", "utf-8-mac");
+    if (nfd2nfc == (iconv_t)-1)
+      Debug() << "iconv: utf-8-mac unavailable; path cache will not normalize to NFC";
 #endif
   }
 
   ~CacheEnumData() {
 #ifdef __APPLE__
-    iconv_close(nfd2nfc);
+    if (nfd2nfc != (iconv_t)-1)
+      iconv_close(nfd2nfc);
 #endif
   }
 
   /* Converts in-place */
   void toNFC(char *inout) {
 #ifdef __APPLE__
+    /* Leave the name unchanged if no converter is available
+     * (calling iconv() on (iconv_t)-1 crashes GNU libiconv) */
+    if (nfd2nfc == (iconv_t)-1)
+      return;
+
     size_t srcSize = strlen(inout);
     size_t bufSize = sizeof(buf);
     char *bufPtr = buf;
