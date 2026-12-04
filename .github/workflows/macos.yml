@@ -1,20 +1,22 @@
 name: macOS Build
 
 # macOS-only build, started by hand from the Actions tab
-# (Actions -> macOS Build -> Run workflow -> pick the branch, usually "autobuild").
+# (Actions -> macOS Build -> Run workflow).
 #
-# Same build steps and artifact names as the macOS jobs in autobuild.yml, but
-# without the ~30 other platform jobs, so a Mac build can be retried quickly
-# when GitHub's macOS runners are busy. The runner label can be changed per
-# run if the default queue isn't picking jobs up.
+# Same compiler settings and artifact names as the macOS jobs in autobuild.yml,
+# but everything runs in ONE job, so a run only needs a single macOS runner.
+# (GitHub's arm64 macOS runners are often short on capacity; splitting arches
+# across several jobs meant some never got a machine.)
+# The runner label can be changed per run if the default queue is stuck.
+# To build on your own Mac instead, see macos/build-local.sh.
 
 on:
   workflow_dispatch:
     inputs:
       architectures:
-        description: 'arm64 = Apple Silicon only (fastest). all = arm64 + x86_64 + universal.'
+        description: 'arm64 = Apple Silicon, x86_64 = Intel (also runs on Apple Silicon via Rosetta), all = both + universal'
         type: choice
-        options: ['arm64', 'all']
+        options: ['arm64', 'x86_64', 'all']
         default: 'arm64'
       runner:
         description: 'GitHub-hosted macOS runner label (e.g. macos-latest, macos-15, macos-14)'
@@ -23,13 +25,11 @@ on:
 
 jobs:
   build-macos:
-    name: macOS ${{ matrix.arch_mkxpz }}
+    name: macOS ${{ inputs.architectures }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        arch_mkxpz: ${{ fromJSON(inputs.architectures == 'all' && '["arm64", "x86_64"]' || '["arm64"]') }}
+    timeout-minutes: 180
+    env:
+      ARCHS: ${{ inputs.architectures == 'all' && 'arm64 x86_64' || inputs.architectures }}
     steps:
       - uses: benjlevesque/short-sha@v4.0
         id: short-sha
@@ -47,25 +47,31 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ccache
-          key: macos-${{ matrix.arch_mkxpz }}-
-          restore-keys: macos-${{ matrix.arch_mkxpz }}-
+          key: macos-single-${{ inputs.architectures }}-
+          restore-keys: |
+            macos-single-${{ inputs.architectures }}-
+            macos-single-
+            macos-
 
       - name: Set up ccache
         run: |
           ccache --set-config=cache_dir="$(pwd)/ccache"
           ccache --set-config=compiler_check=content
-          ccache --set-config=max_size=1280MiB
+          ccache --set-config=max_size=2560MiB
           ccache --zero-stats
 
-      - name: Configure
-        run: |
-          meson setup --prefix "$(pwd)/build/artifact" --cross-file macos/meson-${{ matrix.arch_mkxpz }}.txt --buildtype release -Dstrip=true -Db_lto=true build
-
-      - name: Build
+      - name: Configure and build
         id: build
         run: |
           exit_code=0
-          CLICOLOR_FORCE=1 ninja -C build -v || exit_code=$?
+          for arch in $ARCHS; do
+            echo "::group::Configure $arch"
+            meson setup --prefix "$(pwd)/out/$arch/standalone" --cross-file "macos/meson-$arch.txt" --buildtype release -Dstrip=true -Db_lto=true "build-$arch" || { exit_code=1; echo "::endgroup::"; break; }
+            echo "::endgroup::"
+            echo "::group::Build $arch"
+            CLICOLOR_FORCE=1 ninja -C "build-$arch" -v || { exit_code=1; echo "::endgroup::"; break; }
+            echo "::endgroup::"
+          done
           echo exit-code=$exit_code >> "$GITHUB_OUTPUT"
           date -u +time=%Y-%m-%dT%H:%M:%SZ >> "$GITHUB_OUTPUT"
 
@@ -73,93 +79,80 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ccache
-          key: macos-${{ matrix.arch_mkxpz }}-${{ github.sha }}-${{ steps.build.outputs.time }}
+          key: macos-single-${{ inputs.architectures }}-${{ github.sha }}-${{ steps.build.outputs.time }}
 
       - name: Show ccache statistics
         run: |
           ccache --show-stats --verbose
 
       - name: Check build status
+        env:
+          BUILD_EXIT: ${{ steps.build.outputs.exit-code }}
         run: |
-          exit ${{ steps.build.outputs.exit-code }}
+          exit "$BUILD_EXIT"
 
       - name: Prepare artifacts
         run: |
-          meson install -C build --no-rebuild --tags mkxp-z-bundle
-          mv build/artifact build/artifact-bundle
-          meson install -C build --no-rebuild --tags mkxp-z
+          for arch in $ARCHS; do
+            meson install -C "build-$arch" --no-rebuild --tags mkxp-z-bundle
+            mv "out/$arch/standalone" "out/$arch/bundle"
+            meson install -C "build-$arch" --no-rebuild --tags mkxp-z
+          done
 
-      - name: Upload standalone artifact
+      - name: Make universal binary
+        if: ${{ inputs.architectures == 'all' }}
+        run: |
+          mkdir -p out/universal
+          cp -p -R out/x86_64/standalone out/universal/standalone
+          cp -p -R out/arm64/standalone/* out/universal/standalone/
+          lipo out/arm64/standalone/mkxp-z.aarch64 out/x86_64/standalone/mkxp-z.x86_64 -output out/universal/standalone/mkxp-z.universal -create
+          rm out/universal/standalone/mkxp-z.aarch64 out/universal/standalone/mkxp-z.x86_64
+          cp -p -R out/arm64/bundle out/universal/bundle-arm64
+          cp -p -R out/x86_64/bundle out/universal/bundle
+          mv out/universal/bundle-arm64/mkxp-z.aarch64.app out/universal/bundle-arm64/mkxp-z.universal.app
+          mv out/universal/bundle/mkxp-z.x86_64.app out/universal/bundle/mkxp-z.universal.app
+          cp -p -R out/universal/bundle-arm64/* out/universal/bundle/
+          rm -rf out/universal/bundle-arm64
+          lipo out/arm64/bundle/mkxp-z.aarch64.app/Contents/MacOS/bundle_mkxp-z out/x86_64/bundle/mkxp-z.x86_64.app/Contents/MacOS/bundle_mkxp-z -output out/universal/bundle/mkxp-z.universal.app/Contents/MacOS/bundle_mkxp-z -create
+
+      - name: Upload arm64 standalone artifact
+        if: ${{ inputs.architectures != 'x86_64' }}
         uses: actions/upload-artifact@v7
-        with:
-          name: mkxp-z.macos.${{ matrix.arch_mkxpz }}.standalone.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: build/artifact
-
-      - name: Upload bundle artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: mkxp-z.macos.${{ matrix.arch_mkxpz }}.app.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: build/artifact-bundle
-
-  build-macos-universal:
-    name: macOS universal
-    if: ${{ inputs.architectures == 'all' }}
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
-    needs: build-macos
-    steps:
-      - uses: benjlevesque/short-sha@v4.0
-        id: short-sha
-        with:
-          length: 7
-
-      - name: Download arm64 standalone artifact
-        uses: actions/download-artifact@v8
         with:
           name: mkxp-z.macos.arm64.standalone.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact-arm64
+          path: out/arm64/standalone
 
-      - name: Download arm64 bundle artifact
-        uses: actions/download-artifact@v8
+      - name: Upload arm64 bundle artifact
+        if: ${{ inputs.architectures != 'x86_64' }}
+        uses: actions/upload-artifact@v7
         with:
           name: mkxp-z.macos.arm64.app.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact-bundle-arm64
+          path: out/arm64/bundle
 
-      - name: Download x86_64 standalone artifact
-        uses: actions/download-artifact@v8
+      - name: Upload x86_64 standalone artifact
+        if: ${{ inputs.architectures != 'arm64' }}
+        uses: actions/upload-artifact@v7
         with:
           name: mkxp-z.macos.x86_64.standalone.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact-x86_64
+          path: out/x86_64/standalone
 
-      - name: Download x86_64 bundle artifact
-        uses: actions/download-artifact@v8
+      - name: Upload x86_64 bundle artifact
+        if: ${{ inputs.architectures != 'arm64' }}
+        uses: actions/upload-artifact@v7
         with:
           name: mkxp-z.macos.x86_64.app.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact-bundle-x86_64
+          path: out/x86_64/bundle
 
-      - name: Build
-        run: |
-          lipo artifact-arm64/mkxp-z.aarch64 artifact-x86_64/mkxp-z.x86_64 -output mkxp-z.universal -create
-          cp -p -R artifact-arm64/* artifact-x86_64/
-          mv artifact-x86_64 artifact
-          rm artifact/mkxp-z.aarch64
-          rm artifact/mkxp-z.x86_64
-          mv mkxp-z.universal artifact/
-          lipo artifact-bundle-arm64/mkxp-z.aarch64.app/Contents/MacOS/bundle_mkxp-z artifact-bundle-x86_64/mkxp-z.x86_64.app/Contents/MacOS/bundle_mkxp-z -output bundle_mkxp-z -create
-          mv artifact-bundle-arm64/mkxp-z.aarch64.app artifact-bundle-arm64/mkxp-z.universal.app
-          mv artifact-bundle-x86_64/mkxp-z.x86_64.app artifact-bundle-x86_64/mkxp-z.universal.app
-          cp -p -R artifact-bundle-arm64/* artifact-bundle-x86_64/
-          mv artifact-bundle-x86_64 artifact-bundle
-          mv bundle_mkxp-z artifact-bundle/mkxp-z.universal.app/Contents/MacOS/
-
-      - name: Upload standalone artifact
+      - name: Upload universal standalone artifact
+        if: ${{ inputs.architectures == 'all' }}
         uses: actions/upload-artifact@v7
         with:
           name: mkxp-z.macos.universal.standalone.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact
+          path: out/universal/standalone
 
-      - name: Upload bundle artifact
+      - name: Upload universal bundle artifact
+        if: ${{ inputs.architectures == 'all' }}
         uses: actions/upload-artifact@v7
         with:
           name: mkxp-z.macos.universal.app.${{ github.ref_name }}-${{ steps.short-sha.outputs.sha }}
-          path: artifact-bundle
+          path: out/universal/bundle
