@@ -1,0 +1,22 @@
+# Reads the real sample format of WAVE_FORMAT_EXTENSIBLE files. Without this, SDL_sound reports 32-bit float files of that kind as 32-bit integer.
+
+--- a/src/SDL_sound_wav.c
++++ b/src/SDL_sound_wav.c
+@@ -152,6 +152,17 @@
+     BAIL_IF_MACRO(!read_le16(rw, &fmt->wBlockAlign), NULL, 0);
+     BAIL_IF_MACRO(!read_le16(rw, &fmt->wBitsPerSample), NULL, 0);
+ 
++    /* an "extensible" chunk keeps the real format tag in the first two bytes
++     *  of its SubFormat field, after cbSize, the valid bits and the channel mask. */
++    if ((fmt->wFormatTag == FMT_EXTENSIBLE) && (fmt->chunkSize >= 40))
++    {
++        Uint16 subformat;
++        BAIL_IF_MACRO(SDL_RWseek(rw, 8, RW_SEEK_CUR) < 0, NULL, 0);
++        BAIL_IF_MACRO(!read_le16(rw, &subformat), NULL, 0);
++        if ((subformat == FMT_NORMAL) || (subformat == FMT_IEEE_FLOAT))
++            fmt->wFormatTag = subformat;
++    } /* if */
++
+     return 1;
+ } /* read_fmt_chunk */
+ 

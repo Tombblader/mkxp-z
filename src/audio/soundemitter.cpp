@@ -208,6 +208,19 @@ struct SoundOpenHandler : FileSystem::OpenHandler
 		uint8_t sampleSize = formatSampleSize(sample->actual.format);
 		uint32_t sampleCount = decBytes / sampleSize;
 
+		/* OpenAL Soft doesn't support S32 formats, and chooseALFormat() takes
+		 * every 4 byte sample for a float. 24 and 32 bit integer WAV files and
+		 * FLAC files are decoded to S32, so without this they play as loud
+		 * static. SDLSoundSource handles the same case for streamed audio. */
+		if (sample->actual.format == AUDIO_S32SYS)
+		{
+			const Sint32 *in = static_cast<const Sint32*>(sample->buffer);
+			float *out = static_cast<float*>(sample->buffer);
+
+			for (uint32_t i = 0; i < sampleCount; ++i)
+				out[i] = in[i] / 2147483648.0f;
+		}
+
 		buffer = new SoundBuffer;
 		buffer->bytes = sampleSize * sampleCount;
 
