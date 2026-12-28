@@ -6,4 +6,5 @@ directory = SDL2_sound-2.0.4
 method = cmake
 diff_files =
     sdl2_sound-deps.patch,
+    sdl2_sound-wav-extensible.patch,
     end-of-diff-files.patch
