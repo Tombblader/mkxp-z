@@ -240,7 +240,8 @@ jobs:
           sudo apt install -y bison ccache cmake diffutils git make ruby
           # The Meson version provided by APT is too old so we install Meson using pip instead
           sudo apt install -y ninja-build python3-pip
-          pip3 install meson
+          # Meson 1.13 crashes when cross-compiling the FluidSynth subproject
+          pip3 install meson==1.12.1
           sudo apt install -y gcc g++
 
           if [ '${{ matrix.clang }}' = 'true' ]
